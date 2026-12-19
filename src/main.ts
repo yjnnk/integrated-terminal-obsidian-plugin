@@ -63,8 +63,6 @@ export default class IntegratedTerminalPlugin extends Plugin {
     this.addRibbonIcon("terminal", "Open Integrated Terminal", () =>
       this.openIntegratedTerminal(false)
     );
-
-    this.loadPtyModule();
   }
 
   onunload() {
@@ -242,10 +240,11 @@ export default class IntegratedTerminalPlugin extends Plugin {
     const leaf = this.app.workspace.getRightLeaf(false) ?? this.app.workspace.getLeaf("tab");
     if (!leaf) return;
 
+    const previousView = leaf.view;
     await leaf.setViewState({ type: VIEW_TYPE_INTEGRATED_TERMINAL, active: true });
     this.app.workspace.revealLeaf(leaf);
 
-    if (restartAtActivePath && leaf.view instanceof IntegratedTerminalView) {
+    if (restartAtActivePath && leaf.view === previousView && leaf.view instanceof IntegratedTerminalView) {
       leaf.view.restartAtActivePath();
     }
   }
@@ -257,7 +256,6 @@ class IntegratedTerminalView extends ItemView {
   private fitAddon: FitAddon | null = null;
   private ptyProcess: PtyProcess | null = null;
   private terminalHostEl: HTMLDivElement | null = null;
-  private cwdEl: HTMLDivElement | null = null;
   private statusEl: HTMLDivElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private terminalInputDisposable: { dispose(): void } | null = null;
@@ -285,12 +283,6 @@ class IntegratedTerminalView extends ItemView {
   async onOpen() {
     this.renderLayout();
     this.startAtActivePath();
-
-    this.registerEvent(
-      this.app.workspace.on("active-leaf-change", () => {
-        this.setCwdLabel(this.plugin.getCurrentCwd());
-      })
-    );
   }
 
   async onClose() {
@@ -315,15 +307,12 @@ class IntegratedTerminalView extends ItemView {
     this.contentEl.empty();
     this.contentEl.addClass("integrated-terminal");
 
-    const toolbar = this.contentEl.createDiv({ cls: "integrated-terminal__toolbar" });
-    this.cwdEl = toolbar.createDiv({ cls: "integrated-terminal__cwd" });
-    this.statusEl = toolbar.createDiv({ cls: "integrated-terminal__status" });
-
-    const actions = toolbar.createDiv({ cls: "integrated-terminal__actions" });
+    const actions = this.contentEl.createDiv({ cls: "integrated-terminal__actions" });
+    this.statusEl = this.contentEl.createDiv({ cls: "integrated-terminal__status" });
+    this.statusEl.setAttribute("role", "status");
 
     const restartButton = actions.createEl("button", {
-      text: "Restart Here",
-      cls: "mod-cta"
+      text: "Restart Here"
     });
     restartButton.addEventListener("click", () => this.startAtActivePath());
 
@@ -359,8 +348,6 @@ class IntegratedTerminalView extends ItemView {
     this.registerDomEvent(this.terminalHostEl, "mousedown", () => {
       this.terminal?.focus();
     });
-
-    window.setTimeout(() => this.fitAndResizePty(), 0);
   }
 
   private startAtActivePath() {
@@ -391,7 +378,7 @@ class IntegratedTerminalView extends ItemView {
 
     this.disposeTerminalProcess();
     this.terminal.clear();
-    this.setCwdLabel(cwd);
+    this.setStatus("");
 
     const shellPath = this.plugin.getShellPath();
     const shellArgs = shellPath.includes("zsh") || shellPath.includes("bash") ? ["-l"] : [];
@@ -429,13 +416,11 @@ class IntegratedTerminalView extends ItemView {
       this.ptyProcess = null;
     });
 
-    this.setStatus(`Running ${shellPath}`);
-    this.fitAndResizePty();
     this.terminal.focus();
   }
 
   private scheduleFit() {
-    if (this.resizeFrame) cancelAnimationFrame(this.resizeFrame);
+    if (this.resizeFrame) return;
     this.resizeFrame = requestAnimationFrame(() => {
       this.resizeFrame = 0;
       this.fitAndResizePty();
@@ -443,19 +428,16 @@ class IntegratedTerminalView extends ItemView {
   }
 
   private fitAndResizePty() {
-    if (!this.fitAddon || !this.terminal) return;
+    if (!this.fitAddon || !this.terminal || !this.terminalHostEl?.clientWidth ||
+        !this.terminalHostEl.clientHeight) return;
+
+    const { cols, rows } = this.terminal;
     this.fitAddon.fit();
-
-    if (!this.ptyProcess) return;
-    this.ptyProcess.resize(
-      Math.max(this.terminal.cols, 20),
-      Math.max(this.terminal.rows, 5)
-    );
-  }
-
-  private setCwdLabel(cwd: string | null) {
-    if (!this.cwdEl) return;
-    this.cwdEl.textContent = cwd ? `cwd: ${cwd}` : "cwd: unavailable";
+    const nextCols = Math.max(this.terminal.cols, 20);
+    const nextRows = Math.max(this.terminal.rows, 5);
+    if (nextCols !== Math.max(cols, 20) || nextRows !== Math.max(rows, 5)) {
+      this.ptyProcess?.resize(nextCols, nextRows);
+    }
   }
 
   private setStatus(message: string) {
