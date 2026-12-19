@@ -5,8 +5,8 @@ import {
   ItemView,
   WorkspaceLeaf
 } from "obsidian";
+import { connectOutput } from "./output";
 import path from "path";
-import fs from "fs";
 import { createRequire } from "module";
 import { Terminal } from "xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -14,6 +14,8 @@ import { FitAddon } from "@xterm/addon-fit";
 const VIEW_TYPE_INTEGRATED_TERMINAL = "integrated-terminal-view";
 
 type PtyProcess = {
+  pause(): void;
+  resume(): void;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   kill(signal?: string): void;
@@ -96,89 +98,18 @@ export default class IntegratedTerminalPlugin extends Plugin {
     return this.ptyLoadError;
   }
 
-  private addCandidateDir(
-    bucket: string[],
-    candidate: string | null | undefined
-  ): void {
-    if (!candidate) return;
-    const normalized = path.resolve(candidate);
-    if (normalized.includes("/electron.asar/")) return;
-    if (!bucket.includes(normalized)) bucket.push(normalized);
-  }
-
-  private dirLooksLikePluginDir(candidate: string): boolean {
-    const manifestPath = path.join(candidate, "manifest.json");
-    if (!fs.existsSync(manifestPath)) return false;
-
-    try {
-      const raw = fs.readFileSync(manifestPath, "utf8");
-      const parsed = JSON.parse(raw) as { id?: string };
-      if (parsed.id === this.manifest.id) return true;
-    } catch {
-      // keep fallback checks below
-    }
-
-    return fs.existsSync(path.join(candidate, "main.js"));
-  }
-
   private getRuntimePluginDir(): string | null {
-    const candidates: string[] = [];
-    const manifestDir = (this.manifest as unknown as { dir?: string }).dir;
-    this.addCandidateDir(candidates, manifestDir);
-
     const adapter = this.app.vault.adapter;
-    if (adapter instanceof FileSystemAdapter) {
-      const pluginsRoot = path.join(
-        adapter.getBasePath(),
-        this.app.vault.configDir,
-        "plugins"
-      );
-
-      this.addCandidateDir(candidates, path.join(pluginsRoot, this.manifest.id));
-
-      if (fs.existsSync(pluginsRoot)) {
-        const entries = fs.readdirSync(pluginsRoot, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          this.addCandidateDir(candidates, path.join(pluginsRoot, entry.name));
-        }
-      }
-    }
-
-    // Keep this as a last-resort candidate, but never accept electron.asar paths.
-    if (typeof __dirname === "string" && __dirname.length > 0) {
-      this.addCandidateDir(candidates, __dirname);
-    }
-
-    for (const candidate of candidates) {
-      if (this.dirLooksLikePluginDir(candidate)) {
-        return candidate;
-      }
-    }
-
-    return null;
-  }
-
-  private getScopedRequire() {
-    const runtimeDir = this.getRuntimePluginDir();
-    if (!runtimeDir) return require;
-
-    try {
-      return createRequire(path.join(runtimeDir, "main.js"));
-    } catch {
-      return require;
-    }
-  }
-
-  private getPluginDir(): string | null {
-    const runtimeDir = this.getRuntimePluginDir();
-    if (runtimeDir && fs.existsSync(runtimeDir)) return runtimeDir;
-    return runtimeDir;
+    if (!(adapter instanceof FileSystemAdapter)) return null;
+    const base = adapter.getBasePath();
+    const dir = (this.manifest as { dir?: string }).dir;
+    if (dir) return path.resolve(base, dir);
+    return path.join(base, this.app.vault.configDir, "plugins", this.manifest.id);
   }
 
   private loadPtyModule() {
-    const scopedRequire = this.getScopedRequire();
-    const pluginDir = this.getPluginDir();
+    const pluginDir = this.getRuntimePluginDir();
+    const scopedRequire = pluginDir ? createRequire(path.join(pluginDir, "main.js")) : require;
     const absolutePrebuilt = pluginDir
       ? path.join(pluginDir, "node_modules", "@homebridge", "node-pty-prebuilt-multiarch")
       : null;
@@ -407,9 +338,7 @@ class IntegratedTerminalView extends ItemView {
       this.ptyProcess?.write(data);
     });
 
-    this.ptyOutputDisposable = this.ptyProcess.onData((data) => {
-      this.terminal?.write(data);
-    });
+    this.ptyOutputDisposable = connectOutput(this.ptyProcess, this.terminal);
 
     this.ptyExitDisposable = this.ptyProcess.onExit((event) => {
       this.setStatus(`Shell exited (code ${event.exitCode}). Press Restart Here.`);
